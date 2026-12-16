@@ -573,3 +573,110 @@ fn issue_5_bufwriter_buffer_overflow() {
     let result = buf_writer.into_inner().unwrap();
     assert_eq!(result, b"no-std-io");
 }
+
+#[test]
+fn bufwriter_buffer_tracks_active_len() {
+    use no_std_io2::io::BufWriter;
+
+    let mut storage = [0u8; 16];
+    let mut buf_writer: BufWriter<&mut [u8], 8> = BufWriter::new(&mut storage[..]);
+    assert_eq!(buf_writer.buffer(), b"");
+    assert!(format!("{buf_writer:?}").contains("buffer: 0/8"));
+
+    buf_writer.write_all(b"abc").unwrap();
+    assert_eq!(buf_writer.buffer(), b"abc");
+    assert!(format!("{buf_writer:?}").contains("buffer: 3/8"));
+
+    buf_writer.flush().unwrap();
+    assert_eq!(buf_writer.buffer(), b"");
+    assert!(format!("{buf_writer:?}").contains("buffer: 0/8"));
+}
+
+#[test]
+fn bufwriter_partial_flush_error_preserves_remaining_len() {
+    use no_std_io2::io::BufWriter;
+
+    struct PartialFailWriter {
+        written: Vec<u8>,
+        calls: usize,
+        fail_kind: Option<io::ErrorKind>,
+    }
+
+    impl Write for PartialFailWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.calls == 1 {
+                let n = 2.min(buf.len());
+                self.written.extend_from_slice(&buf[..n]);
+                return Ok(n);
+            }
+            if let Some(kind) = self.fail_kind.take() {
+                if kind == io::ErrorKind::WriteZero {
+                    return Ok(0);
+                }
+                return Err(io::Error::from(kind));
+            }
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut bw: BufWriter<PartialFailWriter, 8> = BufWriter::new(PartialFailWriter {
+        written: Vec::new(),
+        calls: 0,
+        fail_kind: Some(io::ErrorKind::WouldBlock),
+    });
+    bw.write_all(b"abcdef").unwrap();
+
+    assert_eq!(bw.flush().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(bw.get_ref().written, b"ab");
+    assert_eq!(bw.buffer(), b"cdef");
+
+    bw.flush().unwrap();
+    assert_eq!(bw.buffer(), b"");
+    assert_eq!(bw.into_inner().unwrap().written, b"abcdef");
+
+    let mut bw_zero: BufWriter<PartialFailWriter, 8> = BufWriter::new(PartialFailWriter {
+        written: Vec::new(),
+        calls: 0,
+        fail_kind: Some(io::ErrorKind::WriteZero),
+    });
+    bw_zero.write_all(b"abcdef").unwrap();
+    let err = bw_zero.into_inner().unwrap_err();
+    assert_eq!(err.error().kind(), io::ErrorKind::WriteZero);
+    assert_eq!(err.into_inner().buffer(), b"cdef");
+}
+
+#[test]
+fn linewriter_flushes_completed_lines_and_ignores_stale_newlines() {
+    use no_std_io2::io::LineWriter;
+
+    // Partial write leaves "c\n" in the buffer; next non-newline write must flush it.
+    let mut lw: LineWriter<TestWriter, 8> = LineWriter::new(test_writer());
+    assert_eq!(lw.write(b"abc\n").unwrap(), 4);
+    assert_eq!(lw.get_ref().written, b"ab");
+    assert_eq!(lw.write(b"xy").unwrap(), 2);
+    assert_eq!(lw.get_ref().written, b"abc\n");
+    lw.flush().unwrap();
+    assert_eq!(lw.into_inner().unwrap().written, b"abc\nxy");
+
+    // A previously flushed '\n' at buf[S - 1] must not cause partial lines to flush early.
+    let mut lw: LineWriter<TestWriter, 4> = LineWriter::new(TestWriter {
+        written: Vec::new(),
+        per_call: 16,
+    });
+    lw.write_all(b"1").unwrap();
+    lw.write_all(b"23\n").unwrap();
+    assert_eq!(lw.get_ref().written, b"123\n");
+
+    lw.write_all(b"a").unwrap();
+    lw.write_all(b"b").unwrap();
+    assert_eq!(lw.get_ref().written, b"123\n");
+
+    lw.write_all(b"\n").unwrap();
+    assert_eq!(lw.into_inner().unwrap().written, b"123\nab\n");
+}

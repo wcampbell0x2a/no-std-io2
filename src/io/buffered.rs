@@ -433,11 +433,11 @@ where
         struct BufGuard<'a, const S: usize> {
             buffer: &'a mut [u8; S],
             written: usize,
-            len: usize,
+            len: &'a mut usize,
         }
 
         impl<'a, const S: usize> BufGuard<'a, S> {
-            fn new(buffer: &'a mut [u8; S], len: usize) -> Self {
+            fn new(buffer: &'a mut [u8; S], len: &'a mut usize) -> Self {
                 Self {
                     buffer,
                     written: 0,
@@ -447,7 +447,7 @@ where
 
             /// The unwritten part of the buffer
             fn remaining(&self) -> &[u8] {
-                &self.buffer[self.written..self.len]
+                &self.buffer[self.written..*self.len]
             }
 
             /// Flag some bytes as removed from the front of the buffer
@@ -457,22 +457,24 @@ where
 
             /// true if all of the bytes have been written
             fn done(&self) -> bool {
-                self.written >= self.len
+                self.written >= *self.len
             }
         }
 
         impl<const S: usize> Drop for BufGuard<'_, S> {
             fn drop(&mut self) {
                 if self.written > 0 {
-                    let remaining = self.len - self.written;
-                    if remaining > 0 {
-                        self.buffer.copy_within(self.written..self.len, 0);
+                    if self.written < *self.len {
+                        self.buffer.copy_within(self.written..*self.len, 0);
+                        *self.len -= self.written;
+                    } else {
+                        *self.len = 0;
                     }
                 }
             }
         }
 
-        let mut guard = BufGuard::new(&mut self.buf, self.len);
+        let mut guard = BufGuard::new(&mut self.buf, &mut self.len);
         let inner = self.inner.as_mut().unwrap();
         while !guard.done() {
             self.panicked = true;
@@ -491,7 +493,6 @@ where
                 Err(e) => return Err(e),
             }
         }
-        self.len -= guard.written;
         Ok(())
     }
 
@@ -556,7 +557,7 @@ where
     /// let bytes_buffered = buf_writer.buffer().len();
     /// ```
     pub fn buffer(&self) -> &[u8] {
-        &self.buf
+        &self.buf[..self.len]
     }
 
     /// Returns the number of bytes the internal buffer can hold without flushing.
@@ -654,7 +655,7 @@ where
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt.debug_struct("BufWriter")
             .field("writer", &self.inner.as_ref().unwrap())
-            .field("buffer", &format_args!("{}/{}", self.buf.len(), S))
+            .field("buffer", &format_args!("{}/{}", self.len, S))
             .finish()
     }
 }
